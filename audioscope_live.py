@@ -501,15 +501,54 @@ def find_loopback(forced=None):
     return out, int(d["default_samplerate"]), max(1, min(2, d["max_output_channels"] or 2)), d["name"]
 
 
-def open_stream(tap, device, sr, ch, blocksize):
-    lb = sd.WasapiSettings(loopback=True)        # shared mode; this is the passive bit
+# monitor-style INPUT devices that mirror the output mix, used when the installed
+# sounddevice has no real WASAPI loopback (stock PyPI builds don't).
+LOOPBACK_INPUT_HINTS = ("stereo mix", "what u hear", "wave out", "loopback", "rec. playback")
+
+
+def _wasapi_loopback_settings():
+    """sd.WasapiSettings(loopback=True) only exists on patched/forked builds.
+    return the settings object, or None if this build can't do it."""
     try:
-        return sd.InputStream(device=device, channels=ch, samplerate=sr, blocksize=blocksize,
-                              dtype="float32", callback=tap.callback, extra_settings=lb)
-    except Exception:
-        tap.ch = 2
-        return sd.InputStream(device=device, channels=2, samplerate=sr, blocksize=blocksize,
-                              dtype="float32", callback=tap.callback, extra_settings=lb)
+        return sd.WasapiSettings(loopback=True)   # shared mode; the passive bit
+    except TypeError:
+        return None
+
+
+def find_loopback_input():
+    """fallback for stock sounddevice: an INPUT device (Stereo Mix / What U Hear)
+    that carries the render mix. returns (index, sr, ch, name) or None."""
+    for i, d in enumerate(sd.query_devices()):
+        if d["max_input_channels"] > 0 and any(h in d["name"].lower() for h in LOOPBACK_INPUT_HINTS):
+            return (i, int(d["default_samplerate"]),
+                    max(1, min(2, d["max_input_channels"])), d["name"])
+    return None
+
+
+def open_stream(tap, device, sr, ch, blocksize, name):
+    """returns (stream, resolved_name). prefers true WASAPI loopback; falls back
+    to a Stereo-Mix-style monitor input when the sounddevice build lacks it."""
+    lb = _wasapi_loopback_settings()
+    if lb is not None:
+        try:
+            return sd.InputStream(device=device, channels=ch, samplerate=sr, blocksize=blocksize,
+                                  dtype="float32", callback=tap.callback, extra_settings=lb), name
+        except Exception:
+            tap.ch = 2
+            return sd.InputStream(device=device, channels=2, samplerate=sr, blocksize=blocksize,
+                                  dtype="float32", callback=tap.callback, extra_settings=lb), name
+
+    # --- this sounddevice build has no WASAPI loopback: use a monitor input ---
+    found = find_loopback_input()
+    if found is None:
+        raise RuntimeError(
+            "this sounddevice build has no WASAPI loopback (stock PyPI builds don't), and no "
+            "monitor input was found. Enable 'Stereo Mix' in Windows Sound settings "
+            "(Recording tab > right-click > Show Disabled Devices > Enable), then retry.")
+    dev, sr2, ch2, name2 = found
+    tap.sr, tap.ch = sr2, ch2
+    return sd.InputStream(device=dev, channels=ch2, samplerate=sr2, blocksize=blocksize,
+                          dtype="float32", callback=tap.callback), name2
 
 
 def main():
@@ -540,7 +579,7 @@ def main():
 
     tap = Tap(sr, ch)
     try:
-        stream = open_stream(tap, device, sr, tap.ch, args.blocksize)
+        stream, name = open_stream(tap, device, sr, tap.ch, args.blocksize, name)
     except Exception as e:
         print("failed to open loopback stream:", e)
         return
